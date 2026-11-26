@@ -69,7 +69,7 @@ It actively monitors **followed user dynamics and new answers to followed questi
 | :--- | :--- | :--- | :--- |
 | **`/status`** | `状态` | **Live probe** of LLM connectivity & Zhihu Cookie health | `/status` |
 | **`/llm model`** | `模型` | View active LLM model and recommended candidates | `/llm model` |
-| **`/llm model <Name>`**| - | **Hot-switch active model** with pre-flight connection test | `/llm model gemini-3.1-pro-preview` |
+| **`/llm model <Name>`**| - | **Hot-switch active model** with pre-flight connection test | `/llm model gemini-3.8-flash` |
 | **`/llm <question>`** | - | Multi-turn conversational follow-up on latest post | `/llm How does this compare to CXL?` |
 | **`/cookie <Cookie>`** | `更新知乎` | **Hot-update Zhihu cookie** directly from WeChat chat | `/cookie _xsrf=...` |
 | **`/check`** | `查动态` | Trigger an immediate monitoring and evaluation round | `/check` |
@@ -100,7 +100,9 @@ cp config/config.example.yaml config/config.yaml
 Edit `config/config.yaml`:
 1. **WeChat Configuration**: Fill in `corp_id`, `agent_id: 1000004`, and `corp_secret`.
 2. **Zhihu Configuration**: Copy your full `cookie` and personal profile `user_token` from browser DevTools (Network tab).
-3. **LLM Provider**: Fill in `base_url` and `api_key` (compatible with DeepSeek, Gemini, OpenAI, etc.).
+3. **LLM Provider**: Deploy wechat_obsidian's `wehub_llm` gateway first. Use `base_url: http://127.0.0.1:18890/v1` and `gemini-3.8-flash`; real-time evaluation and follow-ups use direct inference, not a research agent. The local key comes from `LLM_GATEWAY_KEY` (loaded by the systemd template). OAuth credentials stay in the gateway; previous accounts are not used as fallbacks.
+
+The shared gateway currently uses the restored OpenAI-compatible API. Antigravity OAuth and proxy configuration are retained. Select the backend in the gateway's private `data/llm-upstream.env`; radar direct-inference routes remain unchanged.
 
 ### 3. Customize Your Research & Evaluation Profile
 Edit `config/user_profile.yaml` to specify your focus areas and negative filters:

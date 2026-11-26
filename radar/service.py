@@ -32,6 +32,8 @@ class SocialRadarService:
         # 1. 初始化存储
         rc = self.cfg.get("radar", {})
         self.storage = RadarStorage(db_path=rc.get("db_path", "data/social_radar.db"))
+        # 自动清洗历史重复 URL 冗余行 (如旧版本按 moment cursor 记录的重复文章)
+        self.storage.deduplicate_existing_records()
         self.min_value_score = int(rc.get("min_value_score", 70))
         self.base_interval_minutes = int(rc.get("base_interval_minutes", 20))
         self.jitter_ratio = float(rc.get("jitter_ratio", 0.3))
@@ -51,7 +53,7 @@ class SocialRadarService:
         self.evaluator = LLMEvaluator(
             base_url=lc.get("base_url", ""),
             api_key=lc.get("api_key", ""),
-            model=lc.get("model", "gemini-3.8-flash"),
+            model=lc.get("model", "default"),
             temperature=float(lc.get("temperature", 0.2)),
             proxy=lc.get("proxy"),
             profile_path="config/user_profile.yaml",
@@ -135,8 +137,8 @@ class SocialRadarService:
 
     def process_item(self, item: SocialItem):
         """处理单条动态或问答：去重、AI 评估、价值决策与通知."""
-        if self.storage.is_processed(item.item_id):
-            logger.debug(f"[{item.platform}] 条目已处理过，跳过: {item.item_id}")
+        if self.storage.is_processed(item.item_id, url=item.url):
+            logger.debug(f"[{item.platform}] 条目已处理过，跳过: {item.item_id} ({item.url})")
             return
 
         logger.info(f"[{item.platform}] 开始 AI 评估: [{item.action}] {item.title[:35]} (作者: {item.author})")
@@ -150,7 +152,7 @@ class SocialRadarService:
                 alert_key="social_radar_llm_alert",
                 title="⚠️ 【社交雷达 - 大模型评估告警】",
                 content=(
-                    f"🤖 当前主模型: `{self.evaluator.model}`\n"
+                    f"🤖 模型选择: `{'跟随网页全局默认（实际模型见错误详情）' if self.evaluator.model == 'default' else self.evaluator.model}`\n"
                     f"❌ 错误详情: {self.evaluator.last_error}\n\n"
                     "📌 处理: 本轮已自动降级为规则启发式评分。\n"
                     "💡 建议: 在微信回复 `/llm model` 检查模型连通性，或回复 `/llm model <新模型>` 切换可用模型！"

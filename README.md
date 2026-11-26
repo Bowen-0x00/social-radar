@@ -69,7 +69,7 @@
 | :--- | :--- | :--- | :--- |
 | **`/status`** | `状态` | **实时探测**大模型连通性与知乎 Cookie 状态看板 | 发送 `/status` |
 | **`/llm model`** | `模型` | 查看大模型当前主模型与常用候选列表 | 发送 `/llm model` |
-| **`/llm model <模型名>`** | - | **热切换并持久化大模型** (支持连通性预检) | 发送 `/llm model gemini-3.1-pro-preview` |
+| **`/llm model <模型名>`** | - | **热切换并持久化大模型** (支持连通性预检) | 发送 `/llm model gemini-3.8-flash` |
 | **`/llm <问题>`** | - | 对最新捕获的高价值动态/文章发起多轮追问 | 发送 `/llm 这个架构与CXL有何差异？` |
 | **`/cookie <Cookie>`** | `更新知乎` | **免登录服务器，直接在微信热更新知乎 Cookie** | 发送 `/cookie _xsrf=...` |
 | **`/check`** | `查动态` | 立即触发一次全源检索与 AI 价值评估 | 发送 `/check` |
@@ -101,7 +101,9 @@ cp config/config.example.yaml config/config.yaml
 编辑 `config/config.yaml` 填入您的凭据：
 1. **企业微信通知配置**：填入 `corp_id`、`agent_id: 1000004` 与 `corp_secret`。
 2. **知乎配置**：在浏览器 F12 网络抓包中复制您的完整 `cookie` 与个人主页 `user_token`。
-3. **大模型配置**：支持 DeepSeek、Gemini、OpenAI 等兼容接口，填入 `base_url` 与 `api_key`。
+3. **大模型配置**：先部署 wechat_obsidian 的 `wehub_llm` 网关，使用 `base_url: http://127.0.0.1:18890/v1` 与 `gemini-3.8-flash`，实时评估和追问均直接请求，不启动研究 agent。业务密钥从 `LLM_GATEWAY_KEY` 环境变量读取（systemd 模板已加载共享文件）；OAuth 凭据只保存在网关，不回退到旧账号。
+
+共享网关当前使用恢复的原 OpenAI-compatible API；Antigravity OAuth 和代理配置保留。后端选择集中在网关私有的 `data/llm-upstream.env`，雷达直调路由保持不变。
 
 ### 3. 定制您的价值关注画像
 编辑 `config/user_profile.yaml`，按需增删您关注的技术方向与严禁打扰的关键词：

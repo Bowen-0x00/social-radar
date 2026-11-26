@@ -60,8 +60,58 @@ class ZhihuMonitor(BaseMonitor):
         logger.debug(f"[Zhihu] 防反爬安全休眠 {sleep_sec:.2f} 秒...")
         time.sleep(sleep_sec)
 
+    @staticmethod
+    def _extract_actor_and_action(it: Dict[str, Any]) -> tuple:
+        """从知乎动态中解析出行动者名称与动作描述."""
+        raw_actor = it.get("actor")
+        actor_name = ""
+        if isinstance(raw_actor, dict):
+            actor_name = (raw_actor.get("name") or "").strip()
+
+        action_text = (it.get("action_text") or "").strip()
+
+        if actor_name and action_text:
+            if action_text.startswith(actor_name):
+                return actor_name, action_text
+            return actor_name, f"{actor_name} {action_text}".strip()
+
+        if action_text:
+            for verb in ("赞同了回答", "赞同了文章", "赞同了想法", "回答了问题", "发表了文章", "发布了视频", "关注了问题"):
+                if action_text.endswith(verb):
+                    extracted_actor = action_text[:-len(verb)].strip()
+                    if extracted_actor:
+                        return extracted_actor, action_text
+            return "", action_text
+
+        return actor_name, actor_name or "产生动态"
+
+    @staticmethod
+    def _format_combined_action(actors: List[str], actions: List[str]) -> str:
+        """组合多个关注人的动态动作描述，清晰呈现多点赞/多动态聚合."""
+        unique_actors = []
+        for a in actors:
+            clean_a = a.strip() if a else ""
+            if clean_a and clean_a not in unique_actors:
+                unique_actors.append(clean_a)
+
+        verbs = []
+        for act in actions:
+            for verb in ("赞同了回答", "赞同了文章", "赞同了想法", "回答了问题", "发表了文章", "发布了视频", "关注了问题"):
+                if verb in act and verb not in verbs:
+                    verbs.append(verb)
+        main_verb = verbs[0] if verbs else "产生动态"
+
+        if not unique_actors:
+            return actions[0] if actions else "产生动态"
+        elif len(unique_actors) == 1:
+            return f"{unique_actors[0]} {main_verb}".strip()
+        elif len(unique_actors) == 2:
+            return f"{unique_actors[0]}、{unique_actors[1]} {main_verb}".strip()
+        else:
+            return f"{unique_actors[0]}、{unique_actors[1]} 等 {len(unique_actors)} 人 {main_verb}".strip()
+
     def fetch_new_items(self) -> List[SocialItem]:
-        """抓取并聚合最新知乎动态与关注问题的新回答."""
+        """抓取并聚合最新知乎动态与关注问题的新回答 (附带批内与跨源去重)."""
         all_items: List[SocialItem] = []
 
         # 1. 抓取“关注的人的动态”
@@ -81,9 +131,25 @@ class ZhihuMonitor(BaseMonitor):
             except Exception as e:
                 logger.error(f"[Zhihu] 抓取关注问题回答异常: {e}")
 
-        logger.info(f"[Zhihu] 本轮共抓取到 {len(all_items)} 条候选动态/回答")
-        return all_items
+        # 批内跨来源去重 (例如同一回答既出现在关注人动态，又出现在关注问题新回答中)
+        unique_items: List[SocialItem] = []
+        seen_ids = set()
+        seen_urls = set()
 
+        for item in all_items:
+            clean_url = item.url.split("?")[0].rstrip("/") if item.url else ""
+            if item.item_id in seen_ids:
+                continue
+            if clean_url and clean_url in seen_urls:
+                continue
+
+            seen_ids.add(item.item_id)
+            if clean_url:
+                seen_urls.add(clean_url)
+            unique_items.append(item)
+
+        logger.info(f"[Zhihu] 本轮共聚合 {len(unique_items)} 条候选动态/回答 (原始候选 {len(all_items)} 条)")
+        return unique_items
     def _fetch_moments(self, limit: int = 12) -> List[SocialItem]:
         """抓取关注人的时间线动态 (api/v3/moments)."""
         url = f"https://www.zhihu.com/api/v3/moments?limit={limit}"
@@ -107,29 +173,30 @@ class ZhihuMonitor(BaseMonitor):
             logger.warning(f"[Zhihu] 动态接口异常 HTTP {resp.status_code}")
             return []
 
-        items: List[SocialItem] = []
+        # 按 item_id 分组聚合，去重同一文章/回答的多次动态并汇总点赞关注人
+        grouped_moments: Dict[str, Dict[str, Any]] = {}
         raw_data = resp.json().get("data", [])
 
         for it in raw_data:
-            action_text = it.get("action_text", "")
-            actor = it.get("actor", {}).get("name", "")
             target = it.get("target", {})
             if not target:
                 continue
 
-            target_type = target.get("type", "")
-            target_id = target.get("id", "")
+            target_type = str(target.get("type", "")).strip()
+            target_id = str(target.get("id", "")).strip()
             if not target_id:
                 continue
 
-            # 区分问答与专栏文章
+            # 区分问答与专栏文章，构造基于真实内容实体的唯一标识 item_id
             title = ""
             content_snippet = ""
             author = ""
             upvotes = 0
             url = ""
+            item_id = ""
 
             if target_type == "answer":
+                item_id = f"zhihu_ans_{target_id}"
                 q_info = target.get("question", {})
                 title = q_info.get("title", "")
                 author = target.get("author", {}).get("name", "匿名用户")
@@ -139,6 +206,7 @@ class ZhihuMonitor(BaseMonitor):
                 qid = q_info.get("id", "")
                 url = f"https://www.zhihu.com/question/{qid}/answer/{target_id}"
             elif target_type == "article":
+                item_id = f"zhihu_art_{target_id}"
                 title = target.get("title", "")
                 author = target.get("author", {}).get("name", "匿名用户")
                 excerpt = target.get("excerpt", "") or target.get("content", "")
@@ -151,21 +219,51 @@ class ZhihuMonitor(BaseMonitor):
             if not title:
                 continue
 
-            item_id = f"zhihu_moment_{it.get('id', target_id)}"
+            actor, action_str = self._extract_actor_and_action(it)
+            comments_count = target.get("comment_count", 0)
+            publish_time = target.get("created_time") or it.get("created_time", 0)
+
+            if item_id not in grouped_moments:
+                grouped_moments[item_id] = {
+                    "item_id": item_id,
+                    "target_type": target_type,
+                    "title": title,
+                    "author": author,
+                    "actors": [actor] if actor else [],
+                    "actions": [action_str] if action_str else [],
+                    "url": url,
+                    "content_snippet": content_snippet,
+                    "upvotes": upvotes,
+                    "comments_count": comments_count,
+                    "publish_time": publish_time,
+                }
+            else:
+                gm = grouped_moments[item_id]
+                if actor and actor not in gm["actors"]:
+                    gm["actors"].append(actor)
+                if action_str and action_str not in gm["actions"]:
+                    gm["actions"].append(action_str)
+                gm["upvotes"] = max(gm["upvotes"], upvotes)
+                gm["comments_count"] = max(gm["comments_count"], comments_count)
+                gm["publish_time"] = max(gm["publish_time"], publish_time)
+
+        items: List[SocialItem] = []
+        for gm in grouped_moments.values():
+            combined_action = self._format_combined_action(gm["actors"], gm["actions"])
             items.append(SocialItem(
-                item_id=item_id,
+                item_id=gm["item_id"],
                 platform="zhihu",
                 item_type="moment",
-                title=title,
-                author=author,
-                action=f"{actor} {action_text}".strip(),
-                url=url,
-                content_snippet=content_snippet[:600],
-                upvotes=upvotes,
-                comments_count=target.get("comment_count", 0),
-                publish_time=target.get("created_time") or it.get("created_time", 0)
+                title=gm["title"],
+                author=gm["author"],
+                action=combined_action,
+                url=gm["url"],
+                content_snippet=gm["content_snippet"][:600],
+                upvotes=gm["upvotes"],
+                comments_count=gm["comments_count"],
+                publish_time=gm["publish_time"],
+                extra_metadata={"actors": gm["actors"]}
             ))
-
         return items
 
     def _fetch_following_questions_answers(self, max_q: int = 8) -> List[SocialItem]:
@@ -210,7 +308,7 @@ class ZhihuMonitor(BaseMonitor):
                     clean_text = BeautifulSoup(raw_text, "html.parser").get_text(strip=True)
 
                     answer_items.append(SocialItem(
-                        item_id=f"zhihu_qans_{aid}",
+                        item_id=f"zhihu_ans_{aid}",
                         platform="zhihu",
                         item_type="question_answer",
                         title=q_title,

@@ -23,14 +23,14 @@ x_twitter:
   bearer_token: "YOUR_TWITTER_BEARER_TOKEN"
   monitored_users: []                      # 监控的目标推特用户名列表
 
-# 4. 大语言模型 (LLM) 价值评估配置 (兼容 OpenAI 规范，如 DeepSeek、Gemini、OpenAI 等)
+# 4. 实时评估直接请求本机 Antigravity 网关，不启动研究 agent
 llm:
   enable: true
-  base_url: "https://api.deepseek.com/v1"
-  api_key: "YOUR_LLM_API_KEY"             # 请填入您的大模型 API Key
-  model: "deepseek-chat"                  # 模型名称
+  base_url: "http://127.0.0.1:18890/v1"
+  api_key: ""                              # 从 LLM_GATEWAY_KEY 环境变量读取
+  model: "default"                          # 跟随网页全局默认模型
   temperature: 0.2
-  proxy: null                             # 访问海外大模型接口时的代理端口 (如 http://127.0.0.1:18889)
+  proxy: null
 
 # 5. 雷达监控调度与防封参数
 radar:
