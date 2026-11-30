@@ -91,11 +91,16 @@ class SocialRadarService:
         title = "📡 SocialRadar 社交动态雷达已就绪"
         summary = f"状态: 🟢 运行中 | 监控平台: {', '.join(platforms)}"
 
+        llm_info = self.evaluator.get_runtime_model_info() if hasattr(self.evaluator, "get_runtime_model_info") else None
+        model_label = llm_info["model_display"] if llm_info else f"`{self.cfg['llm']['model']}`"
+        effort_label = llm_info["effort_display"] if llm_info else "未知"
+
         details = f"<b>监控重点</b>: 关注人动态 + 关注问题最新回答<br/>" \
                   f"<b>抓取范围</b>: 最近 {self.max_days_back} 天<br/>" \
                   f"<b>免打扰时段</b>: {self.quiet_hours} (夜间静默不打扰)<br/>" \
                   f"<b>基础周期</b>: 每 {self.base_interval_minutes} 分钟 (随机抖动 ±{int(self.jitter_ratio*100)}%)<br/>" \
                   f"<b>推送阈值</b>: ≥ {self.min_value_score} 分 (大模型自动降噪)<br/>" \
+                  f"<b>大模型</b>: {llm_info['effective_model'] if llm_info else self.cfg['llm']['model']} (Effort: {llm_info['direct_effort'] or '未知' if llm_info else '未知'})<br/>" \
                   f"<div class=\"highlight\">💡 <b>微信快捷指令支持</b>:<br/>" \
                   f"• <code>/check</code> : 立即触发全源检索<br/>" \
                   f"• <code>/status</code> : 查看当前状态看板<br/>" \
@@ -113,7 +118,8 @@ class SocialRadarService:
 **免打扰时段**: `{self.quiet_hours}` (夜间静默不推送)
 **轮询策略**: 基础周期 {self.base_interval_minutes} 分钟 (±{int(self.jitter_ratio*100)}% 随机抖动)
 **价值阈值**: 🔥 **{self.min_value_score} 分** 及以上推送
-**大模型**: {self.cfg['llm']['model']}
+**实际模型**: {model_label}
+**推理深度 (Effort)**: {effort_label}
 
 > 💡 **微信快捷指令支持**：在此对话框回复以下命令可实时调参：
 > - `/check` 或 `查动态`：立即触发一次全源检索
@@ -135,30 +141,51 @@ class SocialRadarService:
             btntxt="进入知乎"
         )
 
-    def process_item(self, item: SocialItem):
-        """处理单条动态或问答：去重、AI 评估、价值决策与通知."""
-        if self.storage.is_processed(item.item_id, url=item.url):
-            logger.debug(f"[{item.platform}] 条目已处理过，跳过: {item.item_id} ({item.url})")
-            return
+    def process_item(self, item: SocialItem, *, from_retry: bool = False) -> str:
+        """处理单条动态或问答：去重、AI 评估、失败保留队列、价值决策与通知.
 
-        logger.info(f"[{item.platform}] 开始 AI 评估: [{item.action}] {item.title[:35]} (作者: {item.author})")
+        Returns:
+            'ok' | 'skipped' | 'pending' | 'failed'
+        """
+        if self.storage.is_processed(item.item_id, url=item.url):
+            if from_retry and hasattr(self.storage, "remove_pending_item"):
+                self.storage.remove_pending_item(item.item_id)
+            logger.debug(f"[{item.platform}] 条目已处理过，跳过: {item.item_id} ({item.url})")
+            return "skipped"
+
+        if not from_retry and hasattr(self.storage, "is_pending") and self.storage.is_pending(item.item_id, url=item.url):
+            logger.debug(f"[{item.platform}] 条目已在待重试队列中，跳过重复即时调用: {item.item_id}")
+            return "pending"
+
+        logger.info(f"[{item.platform}] 开始 AI 评估{' (自动重试)' if from_retry else ''}: [{item.action}] {item.title[:35]} (作者: {item.author})")
 
         # LLM 价值深度评估
-        res: EvaluationResult = self.evaluator.evaluate(item)
-        logger.info(f"[{item.platform}] 评估结果: 价值得分={res.value_score} (阈值: {self.min_value_score}), 噪音={res.is_noise}, 需推送={res.need_notify}")
-        # 检查是否发生大模型评估异常并告警
-        if getattr(self.evaluator, "last_error", None):
+        res: Optional[EvaluationResult] = self.evaluator.evaluate(item)
+        llm_error = getattr(self.evaluator, "last_error", None)
+        if res is None or llm_error:
+            err_msg = str(llm_error or "大模型未返回有效评估结果")
+            if hasattr(self.storage, "enqueue_pending_item"):
+                retry_cnt = self.storage.enqueue_pending_item(item, error=err_msg)
+            else:
+                retry_cnt = 1
+            pending_total = self.storage.get_pending_count() if hasattr(self.storage, "get_pending_count") else 1
+            llm_info = self.evaluator.get_runtime_model_info() if hasattr(self.evaluator, "get_runtime_model_info") else None
+            model_desc = llm_info["model_display"] if llm_info else f"`{self.evaluator.model}`"
+            effort_desc = llm_info["effort_display"] if llm_info else "未知"
             self.notifier.send_alert(
                 alert_key="social_radar_llm_alert",
                 title="⚠️ 【社交雷达 - 大模型评估告警】",
                 content=(
-                    f"🤖 模型选择: `{'跟随网页全局默认（实际模型见错误详情）' if self.evaluator.model == 'default' else self.evaluator.model}`\n"
-                    f"❌ 错误详情: {self.evaluator.last_error}\n\n"
-                    "📌 处理: 本轮已自动降级为规则启发式评分。\n"
+                    f"🤖 实际模型: {model_desc}\n"
+                    f"🧠 推理深度 (Effort): {effort_desc}\n"
+                    f"❌ 错误详情: {err_msg}\n\n"
+                    f"📌 处理: 该条动态未写入已处理去重库，已保留至待重试队列（当前待重试: {pending_total} 条，第 {retry_cnt} 次记录），大模型恢复后将自动补评！\n"
                     "💡 建议: 在微信回复 `/llm model` 检查模型连通性，或回复 `/llm model <新模型>` 切换可用模型！"
                 )
             )
+            return "failed"
 
+        logger.info(f"[{item.platform}] 评估结果: 价值得分={res.value_score} (阈值: {self.min_value_score}), 噪音={res.is_noise}, 需推送={res.need_notify}")
 
         notified = False
         if res.need_notify:
@@ -202,7 +229,7 @@ class SocialRadarService:
                     btntxt=btn_text
                 )
 
-        # 记录入库去重
+        # 记录入库去重并从待重试队列移除
         self.storage.record_item(
             item_id=item.item_id,
             platform=item.platform,
@@ -214,16 +241,58 @@ class SocialRadarService:
             is_notified=notified,
             core_insight=res.core_insight
         )
+        if from_retry and hasattr(self.storage, "remove_pending_item"):
+            self.storage.remove_pending_item(item.item_id)
+        return "ok"
+
+    def retry_pending_items(self, force: bool = False, limit: int = 20) -> Dict[str, int]:
+        """自动重试因 LLM 故障保留的待评估动态；同轮首次失败即熔断，避免空耗."""
+        if not hasattr(self.storage, "get_due_pending_items"):
+            return {"attempted": 0, "succeeded": 0, "failed": 0, "remaining": 0}
+        pending = self.storage.get_due_pending_items(limit=limit, force=force)
+        if not pending:
+            return {"attempted": 0, "succeeded": 0, "failed": 0, "remaining": self.storage.get_pending_count()}
+
+        logger.info(f"[SocialRadar] 开始自动重试 {len(pending)} 条待补评动态...")
+        attempted = 0
+        succeeded = 0
+        failed = 0
+        for item in pending:
+            attempted += 1
+            outcome = self.process_item(item, from_retry=True)
+            if outcome == "ok":
+                succeeded += 1
+            elif outcome == "failed":
+                failed += 1
+                logger.warning("[SocialRadar] 待重试动态依然遇到 LLM 异常，本轮熔断剩余待重试项，等待下轮恢复")
+                break
+        remaining = self.storage.get_pending_count()
+        if succeeded > 0:
+            logger.info(f"[SocialRadar] 自动补评完成: 成功 {succeeded}/{attempted} 条，队列剩余 {remaining} 条")
+        return {"attempted": attempted, "succeeded": succeeded, "failed": failed, "remaining": remaining}
 
     def poll_all_monitors(self):
-        """遍历所有监控源执行一轮抓取与评估."""
+        """先重试历史待补评动态，再遍历所有监控源执行一轮抓取与评估."""
+        retry_res = self.retry_pending_items()
+        llm_down_this_round = retry_res.get("failed", 0) > 0
+        last_err = getattr(self.evaluator, "last_error", None) or "LLM 通道暂不可用"
+
         for monitor in self.monitors:
             p_name = monitor.get_platform_name()
             logger.info(f"[{p_name}] 正在执行动态检索...")
             try:
                 items = monitor.fetch_new_items()
                 for it in items:
-                    self.process_item(it)
+                    if llm_down_this_round:
+                        if self.storage.is_processed(it.item_id, url=it.url):
+                            continue
+                        if hasattr(self.storage, "is_pending") and not self.storage.is_pending(it.item_id, url=it.url):
+                            self.storage.enqueue_pending_item(it, error=str(last_err))
+                        continue
+                    outcome = self.process_item(it)
+                    if outcome == "failed":
+                        llm_down_this_round = True
+                        last_err = getattr(self.evaluator, "last_error", None) or last_err
             except Exception as e:
                 logger.error(f"[{p_name}] 抓取异常: {e}")
     def _start_command_server(self, port: int = 8085):

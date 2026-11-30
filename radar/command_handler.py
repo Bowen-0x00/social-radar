@@ -2,6 +2,7 @@
 
 import os
 import re
+import threading
 import yaml
 import requests
 from datetime import datetime, time
@@ -126,6 +127,7 @@ class RadarCommandHandler:
         # 1. 实时探测大模型健康状态
         llm_model = self.service.evaluator.model
         llm_ok, llm_cost = self.service.evaluator.test_model(llm_model)
+        llm_info = self._get_llm_runtime_info(llm_model)
         llm_badge = f"🟢 连通正常 (耗时: {llm_cost})" if llm_ok else f"🔴 异常 ({llm_cost})"
 
         # 2. 实时探测知乎 Cookie 状态
@@ -148,10 +150,14 @@ class RadarCommandHandler:
             except Exception as e:
                 cookie_desc = f"⚠️ 探测超时 ({str(e)[:30]})"
 
+        pending_cnt = self.service.storage.get_pending_count() if hasattr(self.service.storage, "get_pending_count") else 0
+        pending_desc = f"**{pending_cnt}** 条 (等待 LLM 恢复自动补评)" if pending_cnt else "0 条 (队列清空)"
+
         return f"""📊 **SocialRadar 当前运行状态看板**
 ━━━━━━━━━━━━━━━━━━
 🟢 **服务状态**: 守护监控中 (防反爬拟人抖动)
-🤖 **大模型引擎**: `{llm_model}` -> {llm_badge}
+🤖 **大模型引擎**: {llm_info['model_display']} ({llm_info['effort_short']}) -> {llm_badge}
+⏳ **待重试队列**: {pending_desc}
 🍪 **知乎抓取凭据**: {cookie_desc}
 🌙 **免打扰时段**: `{quiet_h}` ({quiet_desc})
 📅 **抓取回溯范围**: 最近 **{self.service.max_days_back}** 天内的动态/回答
@@ -318,27 +324,59 @@ class RadarCommandHandler:
         self.service.evaluator.min_value_score = score
         self._update_yaml(["radar", "min_value_score"], score)
         return f"✅ **AI 价值推送阈值已修改**\n\n新阈值: **{score}** 分 (已持久化保存)。"
+    def _get_llm_runtime_info(self, configured_model=None, gateway_settings=None):
+        getter = getattr(self.service.evaluator, "get_runtime_model_info", None)
+        if callable(getter):
+            return getter(configured_model=configured_model, gateway_settings=gateway_settings)
+        cfg_model = configured_model if configured_model is not None else getattr(self.service.evaluator, "model", "default")
+        base_url = getattr(self.service.evaluator, "base_url", "")
+        return {
+            "configured_model": cfg_model,
+            "effective_model": cfg_model,
+            "gateway_default_model": None,
+            "follows_default": cfg_model == "default",
+            "channel_label": "共享网关 (未读取到上游通道)",
+            "model_display": f"`{cfg_model}`",
+            "effort_display": "未知 (网关未返回)",
+            "effort_short": "Effort: 未知",
+            "route_display": f"`{base_url}` (直连)",
+            "models": [],
+        }
+
     def _cmd_llm_model(self, model_arg: str) -> str:
         """处理 /llm model 查看状态或切换大模型指令."""
         # 1. 查询当前模型与状态
         if not model_arg or model_arg.lower() in ("status", "check", "list", "状态"):
             ok, cost_or_err = self.service.evaluator.test_model(self.service.evaluator.model)
             status_badge = f"🟢 连通正常 (响应耗时: {cost_or_err})" if ok else f"🔴 异常 ({cost_or_err})"
-            try:
-                model_list = "\n".join(f"• `{name}`" for name in self.service.evaluator.available_models())
-            except Exception:
+            info = self._get_llm_runtime_info(self.service.evaluator.model)
+            models = info.get("models") or []
+            if not models:
+                try:
+                    models = sorted(self.service.evaluator.available_models())
+                except Exception:
+                    models = []
+            if models:
+                effective = info.get("effective_model")
+                model_list = "\n".join(
+                    f"• `{name}` (当前)" if name == effective else f"• `{name}`"
+                    for name in models
+                )
+            else:
                 model_list = "模型目录暂不可用"
 
             return (
                 "🤖 **SocialRadar 大模型状态看板**\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 当前主模型: `{self.service.evaluator.model}`\n"
+                f"📡 当前通道: {info['channel_label']}\n"
+                f"🤖 实际模型: {info['model_display']}\n"
+                f"🧠 推理深度 (Effort): {info['effort_display']}\n"
                 f"⚡ 实时连通性: {status_badge}\n"
-                f"🌐 接口地址: `{self.service.evaluator.base_url}`\n\n"
-                f"📋 **账号模型目录**:\n{model_list}\n\n"
+                f"🌐 网关路由: {info['route_display']}\n\n"
+                f"📋 **可用模型目录**:\n{model_list}\n\n"
                 "💡 **切换模型命令**:\n"
-                "发送：`/llm model <模型名称>`\n"
-                "例如：`/llm model gemini-3.8-flash`"
+                "• 独立指定：`/llm model <模型名称>`（如 `/llm model gemini-3.8-flash`）\n"
+                "• 跟随全局：`/llm model default`"
             )
 
         # 2. 切换模型
@@ -346,26 +384,39 @@ class RadarCommandHandler:
         logger.info(f"[SocialRadar] 用户请求切换大模型至: {target_model}")
 
         ok, cost_or_err = self.service.evaluator.test_model(target_model)
+        fetch_gw = getattr(self.service.evaluator, "fetch_gateway_settings", None)
+        gw = fetch_gw() if callable(fetch_gw) else None
         if ok:
             old_model = self.service.evaluator.model
+            old_info = self._get_llm_runtime_info(old_model, gateway_settings=gw)
             self.service.evaluator.model = target_model
             self._update_yaml(["llm", "model"], target_model)
+            new_info = self._get_llm_runtime_info(target_model, gateway_settings=gw)
+            pending_cnt = self.service.storage.get_pending_count() if hasattr(self.service.storage, "get_pending_count") else 0
+            retry_tip = ""
+            if pending_cnt > 0 and hasattr(self.service, "retry_pending_items"):
+                threading.Thread(target=self.service.retry_pending_items, kwargs={"force": True}, daemon=True).start()
+                retry_tip = f"\n🔁 检测到 {pending_cnt} 条历史待补评动态，已在后台自动触发重试！"
             return (
                 "✅ **大模型切换成功！**\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"🔄 原模型: `{old_model}`\n"
-                f"🤖 新模型: `{target_model}`\n"
+                f"📡 当前通道: {new_info['channel_label']}\n"
+                f"🔄 原模型: {old_info['model_display']}\n"
+                f"🤖 新模型: {new_info['model_display']}\n"
+                f"🧠 推理深度 (Effort): {new_info['effort_display']}\n"
                 f"⚡ 连通性测试: 🟢 通过 (耗时: {cost_or_err})\n"
-                "💾 配置文件已持久化保存，后续雷达动态评估将自动使用该模型！"
+                f"💾 配置文件已持久化保存，后续雷达动态评估将自动使用新模型！{retry_tip}"
             )
         else:
+            cur_info = self._get_llm_runtime_info(self.service.evaluator.model, gateway_settings=gw)
+            target_info = self._get_llm_runtime_info(target_model, gateway_settings=gw)
             return (
                 "⚠️ **模型连通性测试失败！**\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"目标模型: `{target_model}`\n"
+                f"🎯 目标模型: {target_info['model_display']}\n"
                 f"❌ 失败原因: {cost_or_err}\n\n"
-                f"🛡️ 为保障监控不中断，雷达仍保持当前可用模型: `{self.service.evaluator.model}`\n"
-                "💡 建议：发送 `/llm model` 查看可用候选模型列表。"
+                f"🛡️ 为保障监控不中断，雷达仍保持当前模型: {cur_info['model_display']}\n"
+                "💡 建议：发送 `/llm model` 查看可用模型列表。"
             )
 
 

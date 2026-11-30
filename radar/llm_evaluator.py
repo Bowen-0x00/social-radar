@@ -3,6 +3,7 @@
 import re
 import json
 import os
+from urllib.parse import urlparse
 import yaml
 import httpx
 from typing import Dict, Any, List, Optional
@@ -10,6 +11,35 @@ from openai import OpenAI
 from loguru import logger
 
 from .models import SocialItem, EvaluationResult
+
+
+def _gateway_root_url(base_url: str) -> str:
+    root = (base_url or "").strip().rstrip("/")
+    for suffix in ("/agent/v1", "/v1"):
+        if root.endswith(suffix):
+            return root[: -len(suffix)]
+    return root
+
+
+def _format_channel_label(backend: Optional[str], upstream_base_url: str = "") -> str:
+    if backend == "openai-compatible":
+        host = urlparse(upstream_base_url).netloc if upstream_base_url else ""
+        return f"OpenAI 兼容 API (`{host}`)" if host else "OpenAI 兼容 API"
+    if backend == "antigravity":
+        return "Antigravity OAuth"
+    return "共享网关 (未读取到上游通道)"
+
+
+def _format_model_display(configured_model: str, effective_model: str, gateway_default_model: Optional[str]) -> str:
+    if configured_model == "default":
+        if effective_model and effective_model != "default":
+            return f"`{effective_model}` (跟随全局 `default`)"
+        return "`default` (未解析到全局默认模型)"
+    if gateway_default_model:
+        if effective_model == gateway_default_model:
+            return f"`{effective_model}` (独立指定，与全局默认一致)"
+        return f"`{effective_model}` (独立指定，全局默认: `{gateway_default_model}`)"
+    return f"`{effective_model}`"
 
 
 class LLMEvaluator:
@@ -38,6 +68,7 @@ class LLMEvaluator:
         self.proxy = proxy
         self.client: Optional[OpenAI] = None
         self.last_error: Optional[str] = None
+        self.last_resolved_model: Optional[str] = None
 
         if self.enable:
             self.client = OpenAI(
@@ -56,6 +87,9 @@ class LLMEvaluator:
         if response_format:
             kwargs["response_format"] = response_format
         response = self.client.chat.completions.create(**kwargs)
+        resolved = getattr(response, "model", None)
+        if resolved:
+            self.last_resolved_model = str(resolved)
         content = response.choices[0].message.content or ""
         if not content.strip():
             raise RuntimeError("模型未返回有效回答")
@@ -64,7 +98,56 @@ class LLMEvaluator:
     def available_models(self) -> List[str]:
         if not self.client:
             return []
-        return [model.id for model in self.client.models.list().data]
+        return sorted(model.id for model in self.client.models.list().data)
+
+    def fetch_gateway_settings(self) -> Optional[Dict[str, Any]]:
+        """读取本机共享网关的当前通道、全局默认模型与推理深度配置."""
+        root = _gateway_root_url(self.base_url)
+        if not root or not self.api_key:
+            return None
+        try:
+            with httpx.Client(timeout=5.0, trust_env=False) as client:
+                resp = client.get(f"{root}/settings", headers={"Authorization": f"Bearer {self.api_key}"})
+            if resp.status_code == 200:
+                payload = resp.json()
+                settings = payload.get("settings") if isinstance(payload, dict) else None
+                if isinstance(settings, dict):
+                    return settings
+        except Exception as error:
+            logger.debug(f"[Evaluator] 读取共享网关配置失败: {error}")
+        return None
+
+    def get_runtime_model_info(self, configured_model: Optional[str] = None, gateway_settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """解析实际生效模型、上游通道与直连推理深度 (Effort)."""
+        cfg_model = (configured_model if configured_model is not None else self.model or "default").strip() or "default"
+        gw = gateway_settings if gateway_settings is not None else self.fetch_gateway_settings()
+        gw_default = (gw.get("default_model") or "").strip() if isinstance(gw, dict) else ""
+        gw_default_opt = gw_default or None
+        follows_default = cfg_model == "default"
+        effective_model = (gw_default_opt or self.last_resolved_model or "default") if follows_default else cfg_model
+        backend = gw.get("backend") if isinstance(gw, dict) else None
+        upstream_base_url = str(gw.get("base_url") or "") if isinstance(gw, dict) else ""
+        direct_effort = str(gw.get("direct_effort") or "low") if isinstance(gw, dict) else None
+        agent_effort = str(gw.get("agent_effort") or "high") if isinstance(gw, dict) else None
+        models: List[str] = []
+        if isinstance(gw, dict) and isinstance(gw.get("models"), list) and gw["models"]:
+            models = sorted(str(m) for m in set(gw["models"]))
+        return {
+            "configured_model": cfg_model,
+            "effective_model": effective_model,
+            "gateway_default_model": gw_default_opt,
+            "follows_default": follows_default,
+            "backend": backend,
+            "upstream_base_url": upstream_base_url,
+            "channel_label": _format_channel_label(backend, upstream_base_url),
+            "direct_effort": direct_effort,
+            "agent_effort": agent_effort,
+            "model_display": _format_model_display(cfg_model, effective_model, gw_default_opt),
+            "effort_display": f"`{direct_effort}` (直连 `/v1`)" if direct_effort else "未知 (网关未返回)",
+            "effort_short": f"Effort: `{direct_effort}`" if direct_effort else "Effort: 未知",
+            "route_display": f"`{self.base_url}` (直连)",
+            "models": models,
+        }
 
     def test_model(self, model_name: str) -> tuple[bool, str]:
         if not self.client:
@@ -74,8 +157,11 @@ class LLMEvaluator:
         try:
             response = self.client.chat.completions.create(
                 model=model_name, messages=[{"role": "user", "content": "Reply OK"}],
-                max_tokens=16, timeout=12.0,
+                max_tokens=16, timeout=30.0,
             )
+            resolved = getattr(response, "model", None)
+            if resolved:
+                self.last_resolved_model = str(resolved)
             if response.choices[0].message.content:
                 return True, f"{time.monotonic() - start:.2f}s"
             return False, "模型未返回回答"
@@ -90,13 +176,16 @@ class LLMEvaluator:
             logger.warning(f"[Evaluator] 加载用户画像失败 ({path}): {e}")
             return {}
 
-    def evaluate(self, item: SocialItem) -> EvaluationResult:
-        """对动态或回答进行多维度价值评测与降噪."""
-        if self.enable and self.client:
-            res = self._evaluate_with_llm(item)
-            if res:
-                return res
+    def evaluate(self, item: SocialItem) -> Optional[EvaluationResult]:
+        """对动态或回答进行多维度价值评测与降噪.
 
+        - 已启用大模型时：调用大模型评估；失败时返回 None（由调用方保留至待重试队列），不降级覆盖去重记录。
+        - 未启用大模型时：使用本地规则启发式评分。
+        """
+        if self.enable and self.client:
+            return self._evaluate_with_llm(item)
+
+        self.last_error = None
         return self._heuristic_evaluate(item)
 
     def _evaluate_with_llm(self, item: SocialItem) -> Optional[EvaluationResult]:

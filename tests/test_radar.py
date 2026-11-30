@@ -352,3 +352,125 @@ def test_service_deduplication_prevents_repush(tmp_path, monkeypatch):
     service.process_item(item2)
     # 第二次绝对不应再推送！
     assert len(pushed_messages) == 1
+
+
+def test_llm_model_status_displays_resolved_model_and_direct_effort(monkeypatch, tmp_path):
+    """测试 SocialRadar 的 /llm model 与 /status 显示实际生效模型、通道和直连 Effort."""
+    from radar.command_handler import RadarCommandHandler
+
+    gw_settings = {
+        "backend": "openai-compatible",
+        "base_url": "https://api.example.com/v1",
+        "default_model": "gemini-4-hydrogen",
+        "direct_effort": "medium",
+        "agent_effort": "high",
+        "models": ["gemini-4-hydrogen", "gemini-3.8-flash"],
+    }
+    evaluator = LLMEvaluator(
+        base_url="http://127.0.0.1:18890/v1",
+        api_key="test-key",
+        model="default",
+        enable=False,
+    )
+    monkeypatch.setattr(evaluator, "fetch_gateway_settings", lambda: gw_settings)
+    monkeypatch.setattr(evaluator, "test_model", lambda m: (True, "0.51s"))
+
+    class DummyService:
+        cfg = {"radar": {"quiet_hours": "off"}, "zhihu": {"cookie": ""}, "llm": {"model": "default"}}
+        max_days_back = 7
+        base_interval_minutes = 20
+        jitter_ratio = 0.3
+        min_value_score = 70
+        storage = RadarStorage(str(tmp_path / "mock2.db"))
+        monitors = []
+
+    svc = DummyService()
+    svc.evaluator = evaluator
+    handler = RadarCommandHandler.__new__(RadarCommandHandler)
+    handler.service = svc
+    handler._update_yaml = lambda k, v: None
+
+    board = handler.handle_command("/llm model")
+    assert "OpenAI 兼容 API (`api.example.com`)" in board
+    assert "`gemini-4-hydrogen` (跟随全局 `default`)" in board
+    assert "`medium` (直连 `/v1`)" in board
+    assert "• `gemini-4-hydrogen` (当前)" in board
+
+    status = handler.handle_command("/status")
+    assert "`gemini-4-hydrogen` (跟随全局 `default`)" in status
+    assert "Effort: `medium`" in status
+
+
+def test_llm_failure_retains_item_in_pending_and_auto_retries_on_recovery(tmp_path):
+    """测试 SocialRadar 在 LLM 失败时不写入已处理去重库、保留待重试队列，并在恢复后自动补评推送."""
+    from radar.service import SocialRadarService
+    from radar.models import EvaluationResult
+
+    storage = RadarStorage(str(tmp_path / "retry_radar.db"))
+    pushed = []
+    alerts = []
+
+    class FlakyEvaluator:
+        enable = True
+        client = object()
+        model = "default"
+        last_error = None
+        fail = True
+
+        def evaluate(self, item):
+            if self.fail:
+                self.last_error = "503 upstream down"
+                return None
+            self.last_error = None
+            return EvaluationResult(
+                item_id=item.item_id,
+                value_score=88,
+                need_notify=True,
+                core_insight="CXL 池化内存新架构",
+                value_reason="强相关前沿架构",
+                tags=["#CXL"],
+                is_noise=False,
+            )
+
+    class DummyNotifier:
+        def send_dual_notification(self, **kwargs):
+            pushed.append(kwargs["title"])
+            return True
+
+        def send_alert(self, **kwargs):
+            alerts.append(kwargs["title"])
+            return True
+
+    svc = SocialRadarService.__new__(SocialRadarService)
+    svc.storage = storage
+    svc.evaluator = FlakyEvaluator()
+    svc.notifier = DummyNotifier()
+    svc.quiet_hours = "off"
+    svc.min_value_score = 70
+    svc.monitors = []
+
+    item = SocialItem(
+        item_id="zhihu_ans_777888",
+        platform="zhihu",
+        item_type="question_answer",
+        title="CXL 内存池化架构权衡",
+        author="架构师",
+        action="发布了回答",
+        url="https://www.zhihu.com/question/1/answer/777888",
+        content_snippet="详细推导了带宽与延迟权衡...",
+    )
+
+    # 1. LLM 故障：不写入 processed_items、不降级推送、写入 pending_items
+    assert svc.process_item(item) == "failed"
+    assert not storage.is_processed(item.item_id, url=item.url)
+    assert storage.get_pending_count() == 1
+    assert len(pushed) == 0
+    assert len(alerts) == 1
+
+    # 2. LLM 恢复：自动重试成功、推送通知、落库 processed_items 并清空 pending_items
+    svc.evaluator.fail = False
+    res = svc.retry_pending_items(force=True)
+    assert res["succeeded"] == 1
+    assert res["remaining"] == 0
+    assert storage.is_processed(item.item_id, url=item.url)
+    assert len(pushed) == 1

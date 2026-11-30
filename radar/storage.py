@@ -1,10 +1,12 @@
 """SQLite 社交雷达动态记录与去重模块."""
 
+import json
 import os
 import sqlite3
 from typing import Optional, Dict, Any, List
-from datetime import datetime
+from datetime import datetime, timedelta
 from loguru import logger
+from .models import SocialItem
 
 
 class RadarStorage:
@@ -48,11 +50,33 @@ class RadarStorage:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """)
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS pending_items (
+                item_id TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                item_type TEXT NOT NULL,
+                title TEXT,
+                author TEXT,
+                action TEXT,
+                url TEXT,
+                content_snippet TEXT,
+                upvotes INTEGER DEFAULT 0,
+                comments_count INTEGER DEFAULT 0,
+                publish_time INTEGER DEFAULT 0,
+                extra_metadata TEXT,
+                retry_count INTEGER DEFAULT 0,
+                last_error TEXT,
+                next_retry_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_radar_platform ON processed_items(platform)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_radar_score ON processed_items(value_score)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_radar_created ON processed_items(created_at)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_radar_chat_id ON radar_chat_history(item_id)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_radar_url ON processed_items(url)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_radar_pending_retry ON pending_items(next_retry_at)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_radar_pending_url ON pending_items(url)")
             conn.commit()
             logger.debug(f"[Storage] SQLite 数据库就绪: {self.db_path}")
 
@@ -198,3 +222,165 @@ class RadarStorage:
             LIMIT ?
             """, (item_id, limit))
             return [{"role": r["role"], "content": r["content"]} for r in reversed(cur.fetchall())]
+
+    def is_pending(self, item_id: str, url: Optional[str] = None) -> bool:
+        """检查条目是否已在 LLM 待重试队列中."""
+        if not item_id and not url:
+            return False
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            if item_id:
+                cur.execute("SELECT 1 FROM pending_items WHERE item_id = ? LIMIT 1", (item_id,))
+                if cur.fetchone() is not None:
+                    return True
+            if url:
+                clean_url = url.split("?")[0].rstrip("/")
+                cur.execute(
+                    "SELECT 1 FROM pending_items WHERE url = ? OR url = ? LIMIT 1",
+                    (url, clean_url),
+                )
+                if cur.fetchone() is not None:
+                    return True
+            return False
+
+    def enqueue_pending_item(
+        self,
+        item: SocialItem,
+        error: str = "",
+        retry_delay_seconds: Optional[int] = None,
+    ) -> int:
+        """将 LLM 评估失败的动态保留至待重试队列（带指数退避）."""
+        now = datetime.now()
+        now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+        meta_json = json.dumps(item.extra_metadata or {}, ensure_ascii=False)
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT retry_count FROM pending_items WHERE item_id = ?", (item.item_id,))
+            row = cur.fetchone()
+            new_retry = (int(row["retry_count"]) + 1) if row else 1
+            delay = (
+                retry_delay_seconds
+                if retry_delay_seconds is not None
+                else min(300 * (2 ** min(new_retry - 1, 4)), 3600)
+            )
+            next_retry_str = (now + timedelta(seconds=max(0, delay))).strftime("%Y-%m-%d %H:%M:%S")
+            if row:
+                cur.execute(
+                    """
+                    UPDATE pending_items
+                    SET title = ?, author = ?, action = ?, url = ?, content_snippet = ?,
+                        upvotes = ?, comments_count = ?, publish_time = ?, extra_metadata = ?,
+                        retry_count = ?, last_error = ?, next_retry_at = ?
+                    WHERE item_id = ?
+                    """,
+                    (
+                        item.title,
+                        item.author,
+                        item.action,
+                        item.url,
+                        item.content_snippet,
+                        item.upvotes,
+                        item.comments_count,
+                        item.publish_time,
+                        meta_json,
+                        new_retry,
+                        (error or "")[:500],
+                        next_retry_str,
+                        item.item_id,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO pending_items (
+                        item_id, platform, item_type, title, author, action, url,
+                        content_snippet, upvotes, comments_count, publish_time, extra_metadata,
+                        retry_count, last_error, next_retry_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.item_id,
+                        item.platform,
+                        item.item_type,
+                        item.title,
+                        item.author,
+                        item.action,
+                        item.url,
+                        item.content_snippet,
+                        item.upvotes,
+                        item.comments_count,
+                        item.publish_time,
+                        meta_json,
+                        new_retry,
+                        (error or "")[:500],
+                        next_retry_str,
+                        now_str,
+                    ),
+                )
+            conn.commit()
+            return new_retry
+
+    def get_due_pending_items(
+        self,
+        limit: int = 20,
+        force: bool = False,
+        max_age_days: int = 7,
+    ) -> List[SocialItem]:
+        """拉取到期可重试的待评估动态（自动清理超过 max_age_days 天的过期项）."""
+        now = datetime.now()
+        now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+        expire_str = (now - timedelta(days=max_age_days)).strftime("%Y-%m-%d %H:%M:%S")
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM pending_items WHERE created_at < ?", (expire_str,))
+            if cur.rowcount:
+                logger.info(f"[Storage] 已清理 {cur.rowcount} 条超过 {max_age_days} 天的过期雷达待重试项")
+            if force:
+                cur.execute(
+                    "SELECT * FROM pending_items ORDER BY created_at ASC LIMIT ?",
+                    (limit,),
+                )
+            else:
+                cur.execute(
+                    "SELECT * FROM pending_items WHERE next_retry_at <= ? ORDER BY created_at ASC LIMIT ?",
+                    (now_str, limit),
+                )
+            rows = cur.fetchall()
+            conn.commit()
+
+        items: List[SocialItem] = []
+        for r in rows:
+            try:
+                meta = json.loads(r["extra_metadata"] or "{}")
+            except Exception:
+                meta = {}
+            items.append(
+                SocialItem(
+                    item_id=r["item_id"],
+                    platform=r["platform"],
+                    item_type=r["item_type"],
+                    title=r["title"] or "",
+                    author=r["author"] or "",
+                    action=r["action"] or "",
+                    url=r["url"] or "",
+                    content_snippet=r["content_snippet"] or "",
+                    upvotes=int(r["upvotes"] or 0),
+                    comments_count=int(r["comments_count"] or 0),
+                    publish_time=int(r["publish_time"] or 0),
+                    extra_metadata=meta if isinstance(meta, dict) else {},
+                )
+            )
+        return items
+
+    def remove_pending_item(self, item_id: str):
+        """从待重试队列移除已完成的条目."""
+        with self._get_connection() as conn:
+            conn.execute("DELETE FROM pending_items WHERE item_id = ?", (item_id,))
+            conn.commit()
+
+    def get_pending_count(self) -> int:
+        """获取待重试队列中的条目数."""
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM pending_items")
+            return int(cur.fetchone()[0])
